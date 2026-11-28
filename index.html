@@ -168,6 +168,11 @@ dialog {
   border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink); padding: 0;
   width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 32px);
 }
+#logDlg { width: min(1280px, calc(100vw - 32px)); }
+#logDlg .bar { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 12.5px; }
+#logDlg .bar input[type="number"] { width: 110px; }
+#logDlg .bar .spacer { flex: 1; }
+#logPlot { width: 100%; height: 70vh; }
 dialog::backdrop { background: rgba(5, 10, 14, 0.5); }
 .dlg { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
 .dlg h3 { margin: 0; font-size: 16px; text-wrap: balance; }
@@ -219,10 +224,10 @@ dialog::backdrop { background: rgba(5, 10, 14, 0.5); }
     <section class="sec">
       <h2>Spectra</h2>
       <div class="drop" id="drop">
-        <div>Drop CSV / TXT / JCAMP / HITRAN files (or a saved session) here</div>
+        <div>Drop CSV / TXT / JCAMP / SPC / HITRAN files (or a saved session) here</div>
         <button class="primary" id="btnOpen">Open files...</button>
         <small>Any delimiter. Units detected from headers or values; you will be asked if unclear.</small>
-        <input type="file" id="fileInput" multiple accept=".json,.csv,.txt,.tsv,.dat,.xy,.asc,.prn,.jdx,.dx,.jcamp,.xsc,.spc,.log,.bin,text/plain,text/csv" hidden>
+        <input type="file" id="fileInput" multiple accept=".json,.csv,.txt,.tsv,.dat,.xy,.asc,.prn,.jdx,.dx,.jcamp,.xsc,.spc,.log,.doc,.bin,text/plain,text/csv" hidden>
       </div>
     </section>
 
@@ -341,6 +346,23 @@ dialog::backdrop { background: rgba(5, 10, 14, 0.5); }
     <h3 id="infoTitle"></h3>
     <div class="kv" id="infoKv"></div>
     <div class="actions"><button type="submit" class="primary">Close</button></div>
+  </form>
+</dialog>
+
+<dialog id="logDlg">
+  <form class="dlg" method="dialog">
+    <h3 id="logTitle"></h3>
+    <div class="why" id="logWhy"></div>
+    <div class="bar">
+      <label class="check"><input type="checkbox" id="logShowF" checked> Show F-ratio panels</label>
+      <label class="check" title="Blank out results whose F-ratio (fit check) is above this value"><input type="checkbox" id="logFOn"> Hide results with F-ratio above</label>
+      <input type="number" id="logFMax" value="100000" min="0" step="any">
+      <span class="spacer"></span>
+      <button type="button" id="logPng">PNG</button>
+      <button type="button" id="logCsv">CSV (as shown)</button>
+      <button type="submit" class="primary">Close</button>
+    </div>
+    <div id="logPlot"></div>
   </form>
 </dialog>
 
@@ -794,6 +816,83 @@ function parseBomem(buf, fname) {
     isSettings: w(55) === 4,
     why: `Bomem DA3 binary: ${n.toLocaleString()} points, ${fmt(first)} to ${fmt(x[n - 1])} cm-1, step ${dx.toPrecision(6)}.` };
 }
+/* Thermo Galactic / GRAMS SPC ("new" format, version byte 0x4B little-endian or 0x4C big-endian).
+   512-byte header, optional X array, then per subfile a 32-byte subheader and its Y values (32-bit integers scaled by
+   2^(exp-32), 16-bit by 2^(exp-16), or IEEE floats when exp is -128), then an optional log block with key=value text. */
+const SPC_XTYPES = ["Arbitrary", "Wavenumber (cm-1)", "Micrometers", "Nanometers", "Seconds", "Minutes", "Hertz", "Kilohertz", "Megahertz",
+  "Mass (m/z)", "Parts per million", "Days", "Years", "Raman shift (cm-1)", "Electron volts", "Text labels", "Diode number", "Channel",
+  "Degrees", "Temperature (F)", "Temperature (C)", "Temperature (K)", "Data points", "Milliseconds", "Microseconds", "Nanoseconds",
+  "Gigahertz", "Centimeters", "Meters", "Millimeters", "Hours"];
+const SPC_YTYPES = { 0: "Arbitrary intensity", 1: "Interferogram", 2: "Absorbance", 3: "Kubelka-Munk", 4: "Counts", 5: "Volts", 6: "Degrees",
+  7: "Milliamps", 8: "Millimeters", 9: "Millivolts", 10: "Log(1/R)", 11: "Percent", 12: "Intensity", 13: "Relative intensity", 14: "Energy",
+  16: "Decibel", 19: "Temperature (F)", 20: "Temperature (C)", 21: "Temperature (K)", 22: "Index of refraction", 23: "Extinction coeff.",
+  24: "Real", 25: "Imaginary", 26: "Complex", 128: "Transmission", 129: "Reflectance", 130: "Arbitrary intensity (code 130)", 131: "Emission" };
+function parseGalacticSpc(buf, fname) {
+  const u8 = new Uint8Array(buf);
+  if (u8.length < 544) return null;
+  const ver = u8[1];
+  if (ver === 0x4d) throw new Error("Old-format Galactic SPC file (version byte 0x4D). Only the newer format (0x4B / 0x4C) is supported so far.");
+  if (ver !== 0x4b && ver !== 0x4c) return null;
+  const le = ver === 0x4b, dv = new DataView(buf instanceof ArrayBuffer ? buf : u8.buffer);
+  const flags = u8[0], fexp = dv.getInt8(3), npts = dv.getUint32(4, le), first = dv.getFloat64(8, le), last = dv.getFloat64(16, le);
+  const nsub = dv.getUint32(24, le), xtype = u8[28], ytype = u8[29], date = dv.getUint32(32, le), logoff = dv.getUint32(248, le);
+  const TSPREC = 1, TMULTI = 4, TXYXYS = 0x40, TXVALS = 0x80;
+  const str = (o, n) => { let t = ""; for (let i = o; i < o + n && u8[i]; i++) t += String.fromCharCode(u8[i]); return t.trim(); };
+  if (flags & TXYXYS && nsub > 1) throw new Error("Galactic SPC with a separate X axis per subfile is not supported yet.");
+  if (!(npts > 1) && !(flags & TXYXYS)) throw new Error("Galactic SPC header has no points.");
+  let p = 512, x = null;
+  if (flags & TXVALS && !(flags & TXYXYS)) {
+    x = new Float64Array(npts);
+    for (let i = 0; i < npts; i++) x[i] = dv.getFloat32(p + 4 * i, le);
+    p += 4 * npts;
+  }
+  const ys = [], subs = [];
+  for (let k = 0; k < Math.max(1, nsub); k++) {
+    if (p + 32 > u8.length) break;
+    const subexp = dv.getInt8(p + 1), subnpts = dv.getUint32(p + 16, le), z = dv.getFloat32(p + 4, le);
+    p += 32;
+    let n = npts;
+    if (flags & TXYXYS) {
+      n = subnpts; x = new Float64Array(n);
+      for (let i = 0; i < n; i++) x[i] = dv.getFloat32(p + 4 * i, le);
+      p += 4 * n;
+    }
+    const e = flags & TMULTI ? subexp : fexp, w = e === -128 ? 4 : flags & TSPREC ? 2 : 4;
+    if (p + w * n > u8.length) throw new Error("Galactic SPC file is shorter than its header says.");
+    const y = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      y[i] = e === -128 ? dv.getFloat32(p + 4 * i, le) : w === 2 ? dv.getInt16(p + 2 * i, le) * 2 ** (e - 16) : dv.getInt32(p + 4 * i, le) * 2 ** (e - 32);
+    }
+    p += w * n; ys.push(y); subs.push(z);
+  }
+  if (!x) { x = new Float64Array(npts); for (let i = 0; i < npts; i++) x[i] = first + (i * (last - first)) / (npts - 1); }
+  const xname = SPC_XTYPES[xtype] || `X type ${xtype}`, yname = SPC_YTYPES[ytype] || `Y type ${ytype}`;
+  const pad = (v) => String(v).padStart(2, "0");
+  const when = date ? `${date >>> 20}-${pad((date >> 16) & 15)}-${pad((date >> 11) & 31)} ${pad((date >> 6) & 31)}:${pad(date & 63)}` : "";
+  const meta = [
+    ["Format", `Galactic / GRAMS SPC (version 0x${ver.toString(16)}, ${le ? "little" : "big"}-endian)`],
+    ["Source instrument", str(45, 9)], ["Date", when], ["Comment", str(88, 130)],
+    ["X units", xname], ["Y type", yname], ["Resolution", str(36, 9)],
+    ["Y encoding", fexp === -128 ? "32-bit float" : `${flags & TSPREC ? 16 : 32}-bit integer, exponent ${flags & TMULTI ? "per subfile" : fexp}`],
+    ...(ys.length > 1 ? [["Subfiles", String(ys.length)]] : []),
+  ].filter((kv) => kv[1] !== "");
+  if (logoff > 0 && logoff + 64 <= u8.length) {
+    const txt = logoff + dv.getUint32(logoff + 8, le);
+    let t = ""; for (let i = txt; i < u8.length && u8[i]; i++) t += String.fromCharCode(u8[i]);
+    for (const l of t.split(/\r?\n/)) {
+      const m = l.match(/^\s*([^=]{1,40}?)\s*=\s*(.*?)\s*$/);
+      if (m) meta.push(["Log: " + m[1], m[2]]); else if (l.trim()) meta.push(["Log", l.trim()]);
+    }
+  }
+  const kind = { 1: "wn", 2: "um", 3: "nm", 13: "wn" }[xtype] || null;
+  return {
+    cols: [x, ...ys], names: [xname, ...(ys.length > 1 ? ys.map((_, k) => `${yname} ${k + 1} (z ${subs[k]})`) : [yname])],
+    preamble: "", rows: x.length, title: fname.replace(/;\d+$/, ""), jcampKind: kind, meta,
+    info: [`Galactic SPC`, yname, when, str(45, 9), str(88, 130)].filter(Boolean).join("; "),
+    why: `Galactic SPC: ${x.length.toLocaleString()} points, ${fmt(x[0])} to ${fmt(x[x.length - 1])} ${xname}, ${yname}.`,
+  };
+}
+
 /* RSX-11 DMP text dumps: octal word lines ("000000    000027 004756 ...") or /HX byte lines printed right to left. */
 function parseDmpDump(text) {
   const top = text.slice(0, 600);
@@ -833,10 +932,138 @@ function detectUnit(xs, header, preamble) {
 function fmt(v) { return Math.abs(v) >= 100 ? v.toFixed(1) : +v.toPrecision(4) + ""; }
 
 /* ---------------- Import flow ---------------- */
+/* Analysis results logs (e.g. Bomem/GRAMS process-analyzer .DOC exports): tab-separated, quoted text, one row per
+   measured spectrum: date/time, spectrum file, then result columns, each optionally followed by its "F-ratio" fit check.
+   Shown in their own window as a time series; they never go into the spectrum plot. */
+const LOG_TIME = /^\d{4}[\/-]\d{1,2}[\/-]\d{1,2}[ T]\d{1,2}:\d{2}(:\d{2})?$/;
+function looksLikeResultsLog(text) {
+  const head = text.slice(0, 3000).split(/\r?\n/).slice(0, 6).map((l) => l.split("\t").map((c) => c.trim().replace(/^"|"$/g, "")));
+  return head.some((r) => r.length >= 3 && LOG_TIME.test(r[0])) && head.some((r) => /date|time/i.test(r[0] || "") && r.length >= 3);
+}
+function parseResultsLog(text, fname) {
+  const cells = text.split(/\r?\n/).map((l) => l.split("\t").map((c) => c.trim().replace(/^"|"$/g, "")));
+  let stream = "", header = null;
+  const rows = [];
+  for (const r of cells) {
+    if (!r[0]) continue;
+    if (/^stream:?$/i.test(r[0])) { stream = r[1] || ""; continue; }
+    if (!header && /date|time/i.test(r[0]) && r.length >= 3 && !LOG_TIME.test(r[0])) { header = r; continue; }
+    if (header && LOG_TIME.test(r[0])) rows.push(r);
+  }
+  if (!header || !rows.length) throw new Error("Results log: no header or data rows found.");
+  const cols = header.map((name, j) => ({ name, j, numeric: j > 0 && rows.every((r) => r[j] === undefined || r[j] === "" || isFinite(+r[j])) }));
+  const fileCol = cols.find((c) => c.j > 0 && !c.numeric);
+  const series = [];
+  for (const c of cols) {
+    if (!c.numeric) continue;
+    if (/f-?ratio/i.test(c.name) && series.length && series[series.length - 1].f == null) series[series.length - 1].f = c.j;
+    else series.push({ name: c.name, j: c.j, f: null });
+  }
+  return {
+    fname, stream, series: series.map((q) => ({ name: q.name, fname: q.f == null ? null : header[q.f] })),
+    rows: rows.map((r) => ({
+      t: r[0].replace(/\//g, "-"), file: fileCol ? r[fileCol.j] : "",
+      v: series.map((q) => (r[q.j] === "" || r[q.j] === undefined ? null : +r[q.j])),
+      f: series.map((q) => (q.f == null || r[q.f] === "" || r[q.f] === undefined ? null : +r[q.f])),
+    })),
+  };
+}
+
+let logData = null;
+function showResultsLogs(logs) {
+  const key = (L) => L.series.map((q) => q.name).join("|");
+  const same = logs.filter((L) => key(L) === key(logs[0]));
+  if (same.length < logs.length) toast(`Showing ${same.length} of ${logs.length} logs: the others have different columns.`, 6000);
+  const seen = new Set(), rows = [];
+  for (const L of same) for (const r of L.rows) { const k = r.t + "|" + r.file; if (!seen.has(k)) { seen.add(k); rows.push(r); } }
+  rows.sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
+  logData = { stream: same[0].stream, series: same[0].series, rows, files: same.map((L) => L.fname) };
+  $("logTitle").textContent = `Results log${logData.stream ? ": " + logData.stream : ""}`;
+  $("logWhy").textContent = `${logData.files.join(", ")}. ${rows.length.toLocaleString()} rows, ${rows[0].t} to ${rows[rows.length - 1].t}. ` +
+    "F-ratio is the analyzer's fit check: very high values mean the spectrum did not look like the calibration set.";
+  const dlg = $("logDlg");
+  dlg.onclose = () => { Plotly.purge($("logPlot")); logData = null; };
+  dlg.showModal();
+  renderResultsLog();
+}
+function logFiltered(r, k) {
+  const v = r.v[k];
+  if (v == null || !$("logFOn").checked) return v;
+  const lim = +$("logFMax").value;
+  return r.f[k] != null && isFinite(lim) && r.f[k] > lim ? null : v;
+}
+function robustRange(vals, log) {
+  const v = vals.filter((x) => x != null && isFinite(x) && (!log || x > 0)).map((x) => (log ? Math.log10(x) : x)).sort((a, b) => a - b);
+  if (!v.length) return undefined;
+  const lo = v[Math.floor(v.length * 0.01)], hi = v[Math.min(v.length - 1, Math.floor(v.length * 0.99))];
+  const pad = (hi - lo) * 0.08 || (log ? 0.5 : Math.abs(hi) * 0.1 || 1);
+  return [lo - pad, hi + pad];
+}
+function logFigure() {
+  const D = logData, showF = $("logShowF").checked;
+  const ink = cssVar("--ink"), grid = cssVar("--grid"), plotBg = cssVar("--plot-bg"), panel = cssVar("--panel"), line = cssVar("--line");
+  const font = cssVar("--font-ui"), mono = cssVar("--font-mono");
+  const panels = [];
+  D.series.forEach((q, k) => {
+    panels.push({ name: q.name, k, log: false });
+    if (showF && q.fname) panels.push({ name: `${q.fname} (${q.name})`, k, log: true });
+  });
+  const t = D.rows.map((r) => r.t), file = D.rows.map((r) => r.file);
+  const traces = [], layout = {
+    paper_bgcolor: panel, plot_bgcolor: plotBg, font: { color: ink, family: font, size: 12 },
+    margin: { l: 70, r: 18, t: 10, b: 40 }, showlegend: false, hovermode: "closest",
+    hoverlabel: { font: { family: mono, size: 12 } },
+    grid: { rows: panels.length, columns: 1, pattern: "coupled", roworder: "top to bottom", ygap: 0.12 },
+    xaxis: { type: "date", gridcolor: grid, linecolor: line, tickfont: { family: mono } },
+  };
+  panels.forEach((pn, i) => {
+    const ya = i ? "y" + (i + 1) : "y";
+    const y = D.rows.map((r) => (pn.log ? r.f[pn.k] : logFiltered(r, pn.k)));
+    traces.push({
+      type: "scattergl", mode: "lines+markers", x: t, y, yaxis: ya, customdata: file, connectgaps: false,
+      line: { width: 1, color: pn.log ? "#d9822b" : "#3a80b3" }, marker: { size: 2.5, color: pn.log ? "#d9822b" : "#3a80b3" },
+      hovertemplate: `%{x}<br>${esc(pn.name)}: %{y:.5g}<br>%{customdata}<extra></extra>`,
+    });
+    layout["yaxis" + (i ? i + 1 : "")] = {
+      title: { text: pn.name, font: { size: 11 } }, type: pn.log ? "log" : "linear", range: robustRange(y, pn.log), autorange: false,
+      gridcolor: grid, linecolor: line, zeroline: false, tickfont: { family: mono }, exponentformat: "power",
+    };
+  });
+  return { traces, layout, n: panels.length };
+}
+function renderResultsLog() {
+  if (!logData) return;
+  const { traces, layout, n } = logFigure();
+  $("logPlot").style.height = `min(72vh, ${120 + 150 * n}px)`;
+  Plotly.react($("logPlot"), traces, layout, { displaylogo: false, responsive: true, modeBarButtonsToRemove: ["select2d", "lasso2d", "toImage"] });
+}
+function logCsv() {
+  const D = logData, cols = ["time", "file"];
+  D.series.forEach((q) => { cols.push(q.name); if (q.fname) cols.push(`${q.fname} (${q.name})`); });
+  const csvq = (v) => `"${String(v).replace(/"/g, '""')}"`;
+  const lines = [cols.map(csvq).join(",")];
+  for (const r of D.rows) {
+    const out = [csvq(r.t), csvq(r.file)];
+    D.series.forEach((q, k) => { const v = logFiltered(r, k); out.push(v == null ? "" : v); if (q.fname) out.push(r.f[k] == null ? "" : r.f[k]); });
+    lines.push(out.join(","));
+  }
+  saveFile(`results-log-${stamp()}.csv`, new Blob([lines.join("\n")], { type: "text/csv" }));
+}
+async function logPng() {
+  const el = $("logPlot");
+  try {
+    const { traces, layout, n } = logFigure();
+    layout.title = { text: $("logTitle").textContent, x: 0.01, font: { size: 15 } };
+    layout.margin = { ...layout.margin, t: 50 };
+    const url = await Plotly.toImage({ data: traces, layout }, { format: "png", width: Math.max(el.clientWidth, 1200), height: Math.max(el.clientHeight, 160 * n + 110), scale: 2 });
+    saveFile(`results-log-${stamp()}.png`, await (await fetch(url)).blob());
+  } catch (e) { toast("Image export failed: " + e.message, 6000); }
+}
+
 let batchChoice = null;
 async function importFiles(files) {
   batchChoice = null;
-  const list = Array.from(files);
+  const list = Array.from(files), logs = [];
   for (let fi = 0; fi < list.length; fi++) {
     const f = list[fi];
     if (/\.json$/i.test(f.name)) { await loadSession(f); continue; }
@@ -851,6 +1078,7 @@ async function importFiles(files) {
         parsed = parseBomem(r.buffer, f.name);
         if (parsed) parsed.why += " Byte order was scrambled (16-byte rows reversed, as printed by DMP /HX) and has been corrected.";
       }
+      if (!parsed) parsed = parseGalacticSpc(buf, f.name);
       if (!parsed) {
         const text = new TextDecoder().decode(buf);
         const dmp = parseDmpDump(text);
@@ -858,7 +1086,9 @@ async function importFiles(files) {
           parsed = parseBomem(dmp.buf, dmp.name);
           if (!parsed) throw new Error("RSX dump read, but it is not a Bomem DA3 spectrum file.");
         } else if (/\.spc$/i.test(f.name)) {
-          throw new Error("Not a Bomem DA3 .SPC file. Thermo/Galactic SPC is not supported; export it as CSV or JCAMP-DX.");
+          throw new Error("Not a Bomem DA3 or Galactic SPC file.");
+        } else if (looksLikeResultsLog(text)) {
+          parsed = { resultsLog: parseResultsLog(text, f.name) };
         } else {
           const isJ = /\.(jdx|dx|jcamp)$/i.test(f.name) || /^\s*##/.test(text.slice(0, 200));
           const isX = /\.xsc$/i.test(f.name) || XSC_HEAD.test(text.slice(0, 120));
@@ -869,6 +1099,7 @@ async function importFiles(files) {
     } catch (e) {
       toast(`${f.name}: ${e.message}`, 6000); continue;
     }
+    if (parsed.resultsLog) { logs.push(parsed.resultsLog); continue; }
     if (parsed.rows < 2) { toast(`${f.name}: fewer than two data rows.`, 6000); continue; }
     const base = parsed.title ? parsed.title.replace(/\.[A-Za-z]{2,4}$/, "") : f.name.replace(/\.[^.]+$/, "");
     const det = parsed.jcampKind
@@ -884,6 +1115,7 @@ async function importFiles(files) {
     addFromParsed(base, parsed, choice);
     if (!needAsk) toast(`${base}: ${parsed.rows.toLocaleString()} points, ${KIND_LABEL[choice.kind]}. ${det.why}`, 5000);
   }
+  if (logs.length) showResultsLogs(logs);
 }
 
 function askImport(fname, parsed, det, remaining) {
@@ -1627,6 +1859,12 @@ function bindControls() {
   };
   $("tClearMarks").onclick = () => { state.marks = []; renderPlot(); };
 
+  $("logShowF").onchange = renderResultsLog;
+  $("logFOn").onchange = renderResultsLog;
+  $("logFMax").onchange = renderResultsLog;
+  $("logPng").onclick = logPng;
+  $("logCsv").onclick = logCsv;
+
   const menu = $("exportMenu");
   $("tExport").onclick = (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; $("tExport").setAttribute("aria-expanded", String(!menu.hidden)); };
   document.addEventListener("click", (e) => { if (!menu.contains(e.target)) { menu.hidden = true; $("tExport").setAttribute("aria-expanded", "false"); } });
@@ -1695,7 +1933,7 @@ state.refColorPrefs = recall("spectra.refColors", {});
 if (!state.refColorPrefs || typeof state.refColorPrefs !== "object") state.refColorPrefs = {};
 state.customRefs = recall("spectra.customRefs", []);
 if (!Array.isArray(state.customRefs)) state.customRefs = [];
-// makeExample(); // uncomment to load the simulated examples on startup...if for some reason needed
+// makeExample(); // uncomment to load the two simulated IR examples on startup
 syncControls();
 bindControls();
 syncThemeButton();
